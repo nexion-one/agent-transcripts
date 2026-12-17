@@ -55,12 +55,21 @@ public enum TranscriptReader {
            let messages = whole["messages"] as? [[String: Any]] {
             return messages.compactMap { geminiTurn($0) }
         }
-        var turns: [Turn] = []
+        var objects: [[String: Any]] = []
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
             guard let data = line.data(using: .utf8),
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 continue
             }
+            objects.append(object)
+        }
+        // Pi writes a tree, not a list: read in file order it would mix
+        // abandoned branches into the conversation.
+        if objects.contains(where: isPiEntry) {
+            return piTurns(objects)
+        }
+        var turns: [Turn] = []
+        for object in objects {
             // Gemini's newer files sometimes rewrite the whole array in
             // one line rather than appending a turn.
             if let set = object["$set"] as? [String: Any],
@@ -179,6 +188,88 @@ public enum TranscriptReader {
         SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
+    // MARK: - Pi
+
+    /// Pi files a session as `<agentDir>/sessions/--<cwd>--/<iso>_<id>.jsonl`:
+    /// a `session` header line, then entries that each carry an `id` and
+    /// the `parentId` they follow. `/tree` and `/fork` move back to an
+    /// earlier entry and write on from there, so the file holds every
+    /// branch ever taken, and the conversation is only the path from the
+    /// newest entry back to the root.
+    static func isPiEntry(_ object: [String: Any]) -> Bool {
+        guard object["type"] is String, object["id"] is String else { return false }
+        // `parentId` is null on a root, which is still the key being there.
+        return object.keys.contains("parentId")
+    }
+
+    /// Turns on the active branch, oldest first.
+    ///
+    /// The leaf is the last entry in the file, which is also what Pi
+    /// takes when it loads one. A tail of a long file, or the part
+    /// appended since the last look, may not reach the root: the walk
+    /// stops where the parent is not in hand, which is the right answer
+    /// for both.
+    ///
+    /// Compaction entries are left out rather than standing in for the
+    /// messages they absorbed: those messages are still on the path, and
+    /// what was said is the question here, not what the model remembers.
+    static func piTurns(_ objects: [[String: Any]]) -> [Turn] {
+        var byID: [String: [String: Any]] = [:]
+        var leaf: String?
+        for object in objects where isPiEntry(object) {
+            guard let id = object["id"] as? String else { continue }
+            byID[id] = object
+            leaf = id
+        }
+        var path: [[String: Any]] = []
+        var seen: Set<String> = []
+        var cursor = leaf
+        while let id = cursor, !seen.contains(id), let entry = byID[id] {
+            seen.insert(id)
+            path.append(entry)
+            cursor = entry["parentId"] as? String
+        }
+        return path.reversed().compactMap(piTurn)
+    }
+
+    private static func piTurn(_ entry: [String: Any]) -> Turn? {
+        guard (entry["type"] as? String) == "message",
+              let message = entry["message"] as? [String: Any],
+              let role = message["role"] as? String,
+              role == "user" || role == "assistant" else { return nil }
+        // Thinking and tool calls are blocks of their own type, so only
+        // the words come through, as for the other agents.
+        let text = textFromContent(message["content"], keys: ["text"])
+        guard !text.isEmpty else { return nil }
+        return Turn(role: role, text: text)
+    }
+
+    /// The folder Pi files a directory's sessions in: the leading
+    /// separator dropped, every `/`, `\` and `:` turned into `-`, the
+    /// whole wrapped in `--`. Pi resolves the path but does not follow
+    /// symlinks, so callers try both spellings.
+    static func piSessionFolder(cwd: String) -> String {
+        var path = cwd
+        if let first = path.first, first == "/" || first == "\\" { path.removeFirst() }
+        let safe = String(path.map { $0 == "/" || $0 == "\\" || $0 == ":" ? "-" : $0 })
+        return "--\(safe)--"
+    }
+
+    /// Where Pi keeps its sessions: `PI_CODING_AGENT_DIR` when the app was
+    /// started with it, `~/.pi/agent` otherwise.
+    static func piSessionsRoot(home: URL) -> URL {
+        if let custom = ProcessInfo.processInfo.environment["PI_CODING_AGENT_DIR"], !custom.isEmpty {
+            return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath)
+                .appendingPathComponent("sessions")
+        }
+        return home.appendingPathComponent(".pi/agent/sessions")
+    }
+
+    /// Whether a path is one of Pi's session files.
+    static func isPiSessionPath(_ path: String) -> Bool {
+        path.hasSuffix(".jsonl") && path.contains("/sessions/--")
+    }
+
     // MARK: - opencode
 
     /// opencode keeps its conversations in SQLite rather than in files:
@@ -278,7 +369,7 @@ public enum TranscriptReader {
     /// directory, which is a guess when two agents share it.
     public static func locateSource(agentName: String?, sessionID: String?, cwd: String) -> (source: Source, how: String)? {
         switch (agentName ?? "").lowercased() {
-        case "claude", "codex":
+        case "claude", "codex", "pi":
             return locate(agentName: agentName, sessionID: sessionID, cwd: cwd)
                 .map { (.file($0.path), $0.how) }
 
@@ -412,6 +503,27 @@ public enum TranscriptReader {
                 }
                 .max(by: { $0.1 < $1.1 })?.0
             return newest.map { ($0.path, "by-folder") }
+
+        case "pi":
+            let root = piSessionsRoot(home: home)
+            let resolved = URL(fileURLWithPath: cwd).resolvingSymlinksInPath().path
+            var newest: (String, Date)?
+            for spelling in Set([cwd, resolved]) {
+                let dir = root.appendingPathComponent(piSessionFolder(cwd: spelling))
+                let files = (try? FileManager.default.contentsOfDirectory(
+                    at: dir, includingPropertiesForKeys: [.contentModificationDateKey], options: [.skipsHiddenFiles]
+                )) ?? []
+                for url in files where url.pathExtension == "jsonl" {
+                    // The id is the part after the timestamp: `<iso>_<id>.jsonl`.
+                    if let id = sessionID, !id.isEmpty, url.lastPathComponent.hasSuffix("_\(id).jsonl") {
+                        return (url.path, "by-id")
+                    }
+                    guard let date = try? url.resourceValues(forKeys: [.contentModificationDateKey])
+                        .contentModificationDate else { continue }
+                    if newest == nil || date > newest!.1 { newest = (url.path, date) }
+                }
+            }
+            return newest.map { ($0.0, "by-folder") }
 
         case "codex":
             // Codex files by date, with the id in the name, so only an id

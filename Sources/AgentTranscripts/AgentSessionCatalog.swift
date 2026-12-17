@@ -51,7 +51,7 @@ public struct AgentSession: Identifiable, Hashable {
 /// error the user has to deal with, which is why every step is a
 /// `try?` and every unparseable file is skipped.
 ///
-/// Claude Code, Codex and opencode are supported. The others were checked
+/// Claude Code, Codex, opencode and Pi are supported. The others were checked
 /// against their stores on disk and left out for reasons that are about
 /// them, not about effort:
 ///
@@ -64,8 +64,6 @@ public struct AgentSession: Identifiable, Hashable {
 ///   It does have `--list-sessions`, but an index moves whenever another
 ///   session is created, and resuming the wrong conversation is worse
 ///   than not offering the choice.
-/// - **aider** has no session identity at all; its only continuity is
-///   replaying `.aider.chat.history.md`.
 /// - **antigravity** keeps one SQLite file per conversation plus a
 ///   `conversation_summaries.db` index, and that index has the right
 ///   shape: `conversation_id`, `title`, `workspace_uris`. On a real
@@ -92,12 +90,13 @@ public enum AgentSessionCatalog {
         case "claude": return claudeSessions(projectPath: projectPath, limit: limit, home: home)
         case "codex": return codexSessions(projectPath: projectPath, limit: limit, home: home)
         case "opencode": return opencodeSessions(projectPath: projectPath, limit: limit)
+        case "pi": return piSessions(projectPath: projectPath, limit: limit, home: home)
         default: return []
         }
     }
 
     public static func supportsPicker(agentID: String) -> Bool {
-        ["claude", "codex", "opencode"].contains(agentID)
+        ["claude", "codex", "opencode", "pi"].contains(agentID)
     }
 
     // MARK: - Claude Code
@@ -278,6 +277,88 @@ public enum AgentSessionCatalog {
             if let name = object["thread_name"] as? String, !name.isEmpty { out[id] = name }
         }
         return out
+    }
+
+    // MARK: - Pi
+
+    /// `~/.pi/agent/sessions/--<cwd>--/<iso>_<id>.jsonl`, whose first line
+    /// is a `session` header with the id and the cwd. The title is the
+    /// name `/name` gave it (a `session_info` entry, the newest wins),
+    /// else the first thing the user typed.
+    private static func piSessions(projectPath: String, limit: Int, home: URL) -> [AgentSession] {
+        let root = TranscriptReader.piSessionsRoot(home: home)
+        let resolved = URL(fileURLWithPath: projectPath).resolvingSymlinksInPath().path
+        var files: [URL] = []
+        for candidate in Set([projectPath, resolved]) {
+            let dir = root.appendingPathComponent(TranscriptReader.piSessionFolder(cwd: candidate))
+            files += (try? FileManager.default.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            )) ?? []
+        }
+        let transcripts = files
+            .filter { $0.pathExtension == "jsonl" }
+            .compactMap { url -> (URL, Date)? in
+                guard let date = modificationDate(url) else { return nil }
+                return (url, date)
+            }
+            .sorted { $0.1 > $1.1 }
+            .prefix(limit * 2)
+
+        var out: [AgentSession] = []
+        for (url, date) in transcripts {
+            let head = readChunk(url, fromStart: true, bytes: 48_000)
+            guard let header = head.split(separator: "\n").first,
+                  let data = header.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (object["type"] as? String) == "session",
+                  let id = object["id"] as? String, !id.isEmpty,
+                  let cwd = object["cwd"] as? String,
+                  samePath(cwd, projectPath) else { continue }
+            let tail = readChunk(url, fromStart: false, bytes: 48_000)
+            let title = piSessionName(in: tail) ?? piSessionName(in: head) ?? piFirstUserMessage(in: head)
+            out.append(AgentSession(
+                id: id,
+                agentID: "pi",
+                title: title,
+                lastUsed: date,
+                cwd: cwd,
+                path: url.path
+            ))
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    private static func piSessionName(in text: String) -> String? {
+        var found: String?
+        for line in text.split(separator: "\n") where line.contains("\"session_info\"") {
+            guard let data = line.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (object["type"] as? String) == "session_info" else { continue }
+            let name = (object["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            // A name set to nothing clears the one before it.
+            found = (name?.isEmpty == false) ? name : nil
+        }
+        return found
+    }
+
+    private static func piFirstUserMessage(in text: String) -> String? {
+        for line in text.split(separator: "\n") where line.contains("\"user\"") {
+            guard let data = line.data(using: .utf8),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  (object["type"] as? String) == "message",
+                  let message = object["message"] as? [String: Any],
+                  (message["role"] as? String) == "user" else { continue }
+            if let content = message["content"] as? String { return summarize(content) }
+            if let blocks = message["content"] as? [[String: Any]] {
+                for block in blocks where (block["type"] as? String) == "text" {
+                    if let text = block["text"] as? String, !text.isEmpty { return summarize(text) }
+                }
+            }
+        }
+        return nil
     }
 
     // MARK: - opencode

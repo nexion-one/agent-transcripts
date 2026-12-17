@@ -139,7 +139,7 @@ extension TranscriptReaderTests {
     // MARK: - Where a conversation lives
 
     func testAnUnknownAgentHasNowhereToLook() {
-        XCTAssertNil(TranscriptReader.locateSource(agentName: "aider", sessionID: nil, cwd: "/tmp"))
+        XCTAssertNil(TranscriptReader.locateSource(agentName: "amp", sessionID: nil, cwd: "/tmp"))
         XCTAssertNil(TranscriptReader.locateSource(agentName: nil, sessionID: nil, cwd: "/tmp"))
     }
 
@@ -228,5 +228,61 @@ extension TranscriptReaderTests {
 
         let look = TranscriptReader.turnsAppended(path: url.path, after: 0)
         XCTAssertEqual(look.turns.map(\.text), ["in fondo"])
+    }
+
+    // MARK: - Pi
+
+    /// Pi writes a tree: going back with `/tree` and writing on leaves the
+    /// old branch in the file. Only the path from the newest entry back to
+    /// the root is the conversation.
+    func testPiReadsOnlyTheActiveBranch() {
+        let jsonl = """
+        {"type":"session","version":3,"id":"s1","timestamp":"2026-12-11T10:00:00.000Z","cwd":"/tmp/p"}
+        {"type":"message","id":"u1","parentId":null,"timestamp":"t","message":{"role":"user","content":"fix the test"}}
+        {"type":"message","id":"a1","parentId":"u1","timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"which one?"}]}}
+        {"type":"message","id":"u2","parentId":"a1","timestamp":"t","message":{"role":"user","content":[{"type":"text","text":"the old idea"}]}}
+        {"type":"message","id":"a2","parentId":"u2","timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"abandoned"}]}}
+        {"type":"message","id":"u3","parentId":"a1","timestamp":"t","message":{"role":"user","content":[{"type":"text","text":"the login one"}]}}
+        {"type":"message","id":"a3","parentId":"u3","timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"fixed"}]}}
+        """
+        XCTAssertEqual(TranscriptReader.parse(jsonl), [
+            .init(role: "user", text: "fix the test"),
+            .init(role: "assistant", text: "which one?"),
+            .init(role: "user", text: "the login one"),
+            .init(role: "assistant", text: "fixed"),
+        ])
+    }
+
+    func testPiToolCallsThinkingAndResultsAreNotWhatItSaid() {
+        let jsonl = """
+        {"type":"message","id":"u1","parentId":null,"timestamp":"t","message":{"role":"user","content":"list files"}}
+        {"type":"message","id":"a1","parentId":"u1","timestamp":"t","message":{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"ls"}}],"stopReason":"toolUse"}}
+        {"type":"message","id":"r1","parentId":"a1","timestamp":"t","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"a.txt"}],"isError":false}}
+        {"type":"compaction","id":"k1","parentId":"r1","timestamp":"t","summary":"listed files","firstKeptEntryId":"r1","tokensBefore":900}
+        {"type":"message","id":"a2","parentId":"k1","timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"one file: a.txt"}]}}
+        {"type":"session_info","id":"n1","parentId":"a2","timestamp":"t","name":"files"}
+        """
+        XCTAssertEqual(TranscriptReader.parse(jsonl), [
+            .init(role: "user", text: "list files"),
+            .init(role: "assistant", text: "one file: a.txt"),
+        ])
+    }
+
+    func testAPiTailThatMissesTheRootStillReads() {
+        // A bounded tail, or what was appended since the last look, starts
+        // mid-tree: the walk stops where the parent is not in hand.
+        let jsonl = """
+        {"type":"message","id":"u9","parentId":"gone","timestamp":"t","message":{"role":"user","content":"and now?"}}
+        {"type":"message","id":"a9","parentId":"u9","timestamp":"t","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}
+        """
+        XCTAssertEqual(TranscriptReader.parse(jsonl).map(\.text), ["and now?", "done"])
+    }
+
+    func testPiFilesSessionsUnderTheCwdWithSeparatorsAsDashes() {
+        XCTAssertEqual(TranscriptReader.piSessionFolder(cwd: "/Users/me/my.proj"), "--Users-me-my.proj--")
+        XCTAssertTrue(TranscriptReader.isPiSessionPath(
+            "/Users/me/.pi/agent/sessions/--Users-me-p--/2026-12-11T10-00-00-000Z_abc.jsonl"
+        ))
+        XCTAssertFalse(TranscriptReader.isPiSessionPath("/Users/me/.codex/sessions/2026/12/11/rollout-x.jsonl"))
     }
 }
